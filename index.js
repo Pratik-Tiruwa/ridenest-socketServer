@@ -52,6 +52,16 @@ app.post("/emit-all", (req, res) => {
   } catch (error) {
     return res.json({success:false})
   }
+}) 
+
+app.post("/emit-room", (req, res) => { 
+  const {room, event, data} = req.body; 
+  try {
+    io.to(room).emit(event, data); 
+    return res.json({success:true});
+  } catch (error) {
+    return res.json({success:false});
+  }
 })
 
 io.on("connection", (socket) => {
