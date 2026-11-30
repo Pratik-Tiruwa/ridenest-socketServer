@@ -42,7 +42,17 @@ app.post("/emit", async (req, res) => {
   } catch (error) {
     return res.json({ success: false });
   }
-});
+}); 
+
+app.post("/emit-all", (req, res) => { 
+  const {event, data} = req.body; 
+  try {
+    io.emit(event,data);
+    return res.json({success:true}) 
+  } catch (error) {
+    return res.json({success:false})
+  }
+})
 
 io.on("connection", (socket) => {
   socket.on("identity", async (userId) => {
