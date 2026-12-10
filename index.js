@@ -42,27 +42,37 @@ app.post("/emit", async (req, res) => {
   } catch (error) {
     return res.json({ success: false });
   }
-}); 
+});
 
-app.post("/emit-all", (req, res) => { 
-  const {event, data} = req.body; 
+app.post("/emit-all", (req, res) => {
+  const { event, data } = req.body;
   try {
-    io.emit(event,data);
-    return res.json({success:true}) 
+    io.emit(event, data);
+    return res.json({ success: true });
   } catch (error) {
-    return res.json({success:false})
+    return res.json({ success: false });
   }
-}) 
+});
 
-app.post("/emit-room", (req, res) => { 
-  const {room, event, data} = req.body; 
+app.post("/emit-room", (req, res) => {
+  const { room, event, data } = req.body;
   try {
-    io.to(room).emit(event, data); 
-    return res.json({success:true});
+    io.to(room).emit(event, data);
+    return res.json({ success: true });
   } catch (error) {
-    return res.json({success:false});
+    return res.json({ success: false });
   }
-})
+});
+
+const canEmit = (socket, eventName, cooldownMs) => {
+  if (!socket._lastAt) socket._lastAt = {};
+  const now = Date.now();
+  const prev = socket._lastAt[eventName] || 0;
+
+  if (now - prev < cooldownMs) return false;
+  socket._lastAt[eventName] = now;
+  return true;
+};
 
 io.on("connection", (socket) => {
   socket.on("identity", async (userId) => {
@@ -74,12 +84,17 @@ io.on("connection", (socket) => {
   });
 
   socket.on("update-location", async ({ userId, latitude, longitude }) => {
-    await User.findByIdAndUpdate(userId, {
-      location: {
-        type: "Point",
-        coordinates: [longitude, latitude],
-      },
-    });
+    if (!userId || !canEmit(socket, "update-location", 3000)) return;
+    try {
+      await User.findByIdAndUpdate(userId, {
+        location: {
+          type: "Point",
+          coordinates: [longitude, latitude],
+        },
+      });
+    } catch (error) {
+      console.error("update-location error: ", error);
+    }
   });
 
   socket.on("join-ride", (bookingId) => {
@@ -88,6 +103,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("driver-location-update", ({ bookingId, latitude, longitude }) => {
+    if (!bookingId || !canEmit(socket, "driver-location-update", 2000)) return;
     io.to(`ride-${bookingId}`).emit("driver-location", {
       latitude,
       longitude,
@@ -95,6 +111,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("chat-message", (data) => {
+    if (!data?.bookingId || !canEmit(socket, "chat-message", 400)) return;
     io.to(`ride-${data.bookingId}`).emit("chat-message", data);
   });
 
