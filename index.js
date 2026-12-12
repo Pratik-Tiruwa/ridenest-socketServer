@@ -1,9 +1,13 @@
 import express from "express";
 import http from "http";
+import crypto from "crypto";
 import dotenv from "dotenv";
+import cors from "cors";
+import helmet from "helmet";
 import mongoose from "mongoose";
 import { Server } from "socket.io";
 import User from "./models/user.model.js";
+import Booking from "./models/booking.model.js";
 
 dotenv.config();
 
@@ -20,7 +24,72 @@ const connectDb = async () => {
 };
 
 const app = express();
+app.use(helmet());
+app.use(
+  cors({
+    origin: process.env.NEXT_BASE_URL,
+    methods: ["GET", "POST"],
+  })
+);
 app.use(express.json());
+
+const verifyInternalSecret = (req, res, next) => {
+  const secret = process.env.SOCKET_INTERNAL_SECRET;
+  if (!secret || req.headers["x-socket-secret"] !== secret) {
+    return res.status(403).json({ success: false, message: "Forbidden" });
+  }
+  next();
+};
+
+function verifySocketJwt(token) {
+  const secret = process.env.SOCKET_JWT_SECRET;
+  if (!secret || typeof token !== "string") return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest();
+
+  let actualSig;
+  try {
+    actualSig = Buffer.from(sigB64, "base64url");
+  } catch {
+    return null;
+  }
+
+  if (
+    actualSig.length !== expectedSig.length ||
+    !crypto.timingSafeEqual(actualSig, expectedSig)
+  ) {
+    return null;
+  }
+
+  try {
+    const header = JSON.parse(
+      Buffer.from(headerB64, "base64url").toString("utf8")
+    );
+    if (header?.alg !== "HS256") return null;
+
+    const payload = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8")
+    );
+    const now = Math.floor(Date.now() / 1000);
+    if (
+      !payload?.id ||
+      typeof payload.exp !== "number" ||
+      payload.exp <= now
+    ) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
 
 const server = http.createServer(app);
 
@@ -30,12 +99,24 @@ const io = new Server(server, {
   },
 });
 
-app.post("/emit", async (req, res) => {
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  const decoded = verifySocketJwt(token);
+  if (!decoded) {
+    return next(new Error("Unauthorized"));
+  }
+  socket.userId = String(decoded.id);
+  socket.userRole = decoded.role;
+  socket.rideRoles = new Map();
+  next();
+});
+
+app.post("/emit", verifyInternalSecret, async (req, res) => {
   const { event, userId, data } = req.body;
 
   try {
     const user = await User.findById(userId);
-    if (user.socketId) {
+    if (user?.socketId) {
       io.to(user.socketId).emit(event, data);
     }
     return res.json({ success: true });
@@ -44,7 +125,7 @@ app.post("/emit", async (req, res) => {
   }
 });
 
-app.post("/emit-all", (req, res) => {
+app.post("/emit-all", verifyInternalSecret, (req, res) => {
   const { event, data } = req.body;
   try {
     io.emit(event, data);
@@ -54,7 +135,7 @@ app.post("/emit-all", (req, res) => {
   }
 });
 
-app.post("/emit-room", (req, res) => {
+app.post("/emit-room", verifyInternalSecret, (req, res) => {
   const { room, event, data } = req.body;
   try {
     io.to(room).emit(event, data);
@@ -75,18 +156,30 @@ const canEmit = (socket, eventName, cooldownMs) => {
 };
 
 io.on("connection", (socket) => {
-  socket.on("identity", async (userId) => {
-    socket.userId = userId;
-    await User.findByIdAndUpdate(userId, {
-      socketId: socket.id,
-      isOnline: true,
-    });
+  socket.on("identity", async () => {
+    try {
+      await User.findByIdAndUpdate(socket.userId, {
+        socketId: socket.id,
+        isOnline: true,
+      });
+    } catch (error) {
+      console.error("identity error:", error);
+    }
   });
 
-  socket.on("update-location", async ({ userId, latitude, longitude }) => {
-    if (!userId || !canEmit(socket, "update-location", 3000)) return;
+  socket.on("update-location", async ({ latitude, longitude } = {}) => {
+    if (
+      typeof latitude !== "number" ||
+      typeof longitude !== "number" ||
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      !canEmit(socket, "update-location", 3000)
+    ) {
+      return;
+    }
+
     try {
-      await User.findByIdAndUpdate(userId, {
+      await User.findByIdAndUpdate(socket.userId, {
         location: {
           type: "Point",
           coordinates: [longitude, latitude],
@@ -97,30 +190,96 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("join-ride", (bookingId) => {
-    console.log("join ride", bookingId);
-    socket.join(`ride-${bookingId}`);
+  socket.on("join-ride", async (bookingId) => {
+    if (
+      typeof bookingId !== "string" ||
+      !mongoose.Types.ObjectId.isValid(bookingId)
+    ) {
+      return;
+    }
+
+    try {
+      const booking = await Booking.findById(bookingId)
+        .select("user driver")
+        .lean();
+      if (!booking) return;
+
+      const isUser = String(booking.user) === socket.userId;
+      const isDriver = String(booking.driver) === socket.userId;
+      if (!isUser && !isDriver) return;
+
+      socket.rideRoles.set(bookingId, isDriver ? "driver" : "user");
+      socket.join(`ride-${bookingId}`);
+    } catch (error) {
+      console.error("join-ride error:", error);
+    }
   });
 
-  socket.on("driver-location-update", ({ bookingId, latitude, longitude }) => {
-    if (!bookingId || !canEmit(socket, "driver-location-update", 2000)) return;
-    io.to(`ride-${bookingId}`).emit("driver-location", {
-      latitude,
-      longitude,
-    });
-  });
+  socket.on(
+    "driver-location-update",
+    async ({ bookingId, latitude, longitude } = {}) => {
+      if (
+        typeof bookingId !== "string" ||
+        typeof latitude !== "number" ||
+        typeof longitude !== "number" ||
+        !Number.isFinite(latitude) ||
+        !Number.isFinite(longitude) ||
+        !canEmit(socket, "driver-location-update", 2000)
+      ) {
+        return;
+      }
+
+      let roleInRide = socket.rideRoles.get(bookingId);
+      if (!roleInRide && mongoose.Types.ObjectId.isValid(bookingId)) {
+        try {
+          const booking = await Booking.findById(bookingId)
+            .select("driver")
+            .lean();
+          if (booking && String(booking.driver) === socket.userId) {
+            roleInRide = "driver";
+            socket.rideRoles.set(bookingId, "driver");
+          }
+        } catch {
+          return;
+        }
+      }
+
+      if (roleInRide !== "driver") return;
+
+      io.to(`ride-${bookingId}`).emit("driver-location", {
+        latitude,
+        longitude,
+      });
+    }
+  );
 
   socket.on("chat-message", (data) => {
-    if (!data?.bookingId || !canEmit(socket, "chat-message", 400)) return;
-    io.to(`ride-${data.bookingId}`).emit("chat-message", data);
+    if (
+      !data?.bookingId ||
+      typeof data.bookingId !== "string" ||
+      !socket.rooms.has(`ride-${data.bookingId}`) ||
+      !canEmit(socket, "chat-message", 400)
+    ) {
+      return;
+    }
+
+    const roleInRide = socket.rideRoles.get(data.bookingId);
+    io.to(`ride-${data.bookingId}`).emit("chat-message", {
+      ...data,
+      sender: roleInRide ?? data.sender,
+    });
   });
 
   socket.on("disconnect", async () => {
     if (!socket.userId) return;
-    await User.findByIdAndUpdate(socket.userId, {
-      socketId: null,
-      isOnline: false,
-    });
+    try {
+      await User.findByIdAndUpdate(socket.userId, {
+        socketId: null,
+        isOnline: false,
+      });
+    } catch (error) {
+      console.error("disconnect error:", error);
+    }
   });
 });
 

@@ -13,6 +13,7 @@ const userSchema = new mongoose.Schema({
     },
     password: {
         type: String,
+        select: false,
     },
     role: {
         type: String,
@@ -57,9 +58,11 @@ const userSchema = new mongoose.Schema({
     },
     otp: {
         type: String,
+        select: false,
     },
     otpExpiresAt: {
         type: Date,
+        select: false,
     }, 
     socketId :  {
         type : String
