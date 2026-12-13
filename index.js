@@ -29,15 +29,6 @@ const httpLimiter = isRedisConfigured
 const port = process.env.PORT || 6000;
 const mongodbUrl = process.env.MONGODB_URL;
 
-const connectDb = async () => {
-  try {
-    await mongoose.connect(mongodbUrl);
-    console.log("db connected");
-  } catch (error) {
-    console.log("db error");
-  }
-};
-
 const app = express();
 app.use(helmet());
 app.use(
