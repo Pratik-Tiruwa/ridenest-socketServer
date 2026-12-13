@@ -8,8 +8,23 @@ import mongoose from "mongoose";
 import { Server } from "socket.io";
 import User from "./models/user.model.js";
 import Booking from "./models/booking.model.js";
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
 
 dotenv.config();
+
+const isRedisConfigured =
+  Boolean(process.env.UPSTASH_REDIS_REST_URL) &&
+  Boolean(process.env.UPSTASH_REDIS_REST_TOKEN);
+
+const httpLimiter = isRedisConfigured
+  ? new Ratelimit({
+      redis: Redis.fromEnv(),
+      limiter: Ratelimit.slidingWindow(100, "1 m"),
+      analytics: true,
+      prefix: "ridenest:socket-http",
+    })
+  : null;
 
 const port = process.env.PORT || 6000;
 const mongodbUrl = process.env.MONGODB_URL;
@@ -29,7 +44,7 @@ app.use(
   cors({
     origin: process.env.NEXT_BASE_URL,
     methods: ["GET", "POST"],
-  })
+  }),
 );
 app.use(express.json());
 
@@ -38,6 +53,40 @@ const verifyInternalSecret = (req, res, next) => {
   if (!secret || req.headers["x-socket-secret"] !== secret) {
     return res.status(403).json({ success: false, message: "Forbidden" });
   }
+  next();
+};
+
+const limitHttpEmit = async (req, res, next) => {
+  if (!httpLimiter) return next();
+
+  try {
+    const forwarded = req.headers["x-forwarded-for"];
+    const ip =
+      (typeof forwarded === "string" && forwarded.split(",")[0]?.trim()) ||
+      req.ip ||
+      "127.0.0.1";
+
+    const { success, limit, remaining, reset } = await httpLimiter.limit(ip);
+
+    if (!success) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((reset - Date.now()) / 1000),
+      );
+      return res
+        .status(429)
+        .set({
+          "Retry-After": String(retryAfterSeconds),
+          "X-RateLimit-Limit": String(limit),
+          "X-RateLimit-Remaining": String(remaining),
+          "X-RateLimit-Reset": String(reset),
+        })
+        .json({ success: false, message: "Too many emit requests " });
+    }
+  } catch (error) {
+    console.error("Socket HTTP rate limit error (failing open): ", error);
+  }
+
   next();
 };
 
@@ -70,19 +119,15 @@ function verifySocketJwt(token) {
 
   try {
     const header = JSON.parse(
-      Buffer.from(headerB64, "base64url").toString("utf8")
+      Buffer.from(headerB64, "base64url").toString("utf8"),
     );
     if (header?.alg !== "HS256") return null;
 
     const payload = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8")
+      Buffer.from(payloadB64, "base64url").toString("utf8"),
     );
     const now = Math.floor(Date.now() / 1000);
-    if (
-      !payload?.id ||
-      typeof payload.exp !== "number" ||
-      payload.exp <= now
-    ) {
+    if (!payload?.id || typeof payload.exp !== "number" || payload.exp <= now) {
       return null;
     }
     return payload;
@@ -111,7 +156,7 @@ io.use((socket, next) => {
   next();
 });
 
-app.post("/emit", verifyInternalSecret, async (req, res) => {
+app.post("/emit", verifyInternalSecret, limitHttpEmit, async (req, res) => {
   const { event, userId, data } = req.body;
 
   try {
@@ -125,7 +170,7 @@ app.post("/emit", verifyInternalSecret, async (req, res) => {
   }
 });
 
-app.post("/emit-all", verifyInternalSecret, (req, res) => {
+app.post("/emit-all", verifyInternalSecret, limitHttpEmit, (req, res) => {
   const { event, data } = req.body;
   try {
     io.emit(event, data);
@@ -135,7 +180,7 @@ app.post("/emit-all", verifyInternalSecret, (req, res) => {
   }
 });
 
-app.post("/emit-room", verifyInternalSecret, (req, res) => {
+app.post("/emit-room", verifyInternalSecret, limitHttpEmit, (req, res) => {
   const { room, event, data } = req.body;
   try {
     io.to(room).emit(event, data);
@@ -157,6 +202,7 @@ const canEmit = (socket, eventName, cooldownMs) => {
 
 io.on("connection", (socket) => {
   socket.on("identity", async () => {
+    if (!canEmit(socket, "identity", 2000)) return;
     try {
       await User.findByIdAndUpdate(socket.userId, {
         socketId: socket.id,
@@ -193,7 +239,8 @@ io.on("connection", (socket) => {
   socket.on("join-ride", async (bookingId) => {
     if (
       typeof bookingId !== "string" ||
-      !mongoose.Types.ObjectId.isValid(bookingId)
+      !mongoose.Types.ObjectId.isValid(bookingId) ||
+      !canEmit(socket, "join-ride", 500)
     ) {
       return;
     }
@@ -250,7 +297,7 @@ io.on("connection", (socket) => {
         latitude,
         longitude,
       });
-    }
+    },
   );
 
   socket.on("chat-message", (data) => {
