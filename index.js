@@ -28,6 +28,7 @@ const httpLimiter = isRedisConfigured
 
 const port = process.env.PORT || 6000;
 const mongodbUrl = process.env.MONGODB_URL;
+const allowedOrigin = process.env.NEXT_BASE_URL?.replace(/\/+$/, "");
 
 const connectDb = async () => {
   try {
@@ -42,11 +43,18 @@ const app = express();
 app.use(helmet());
 app.use(
   cors({
-    origin: process.env.NEXT_BASE_URL,
+    origin: allowedOrigin,
     methods: ["GET", "POST"],
   }),
 );
 app.use(express.json());
+
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    ok: true,
+    dbConnected: mongoose.connection.readyState === 1,
+  });
+});
 
 const verifyInternalSecret = (req, res, next) => {
   const secret = process.env.SOCKET_INTERNAL_SECRET;
@@ -140,7 +148,7 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: process.env.NEXT_BASE_URL,
+    origin: allowedOrigin,
   },
 });
 
