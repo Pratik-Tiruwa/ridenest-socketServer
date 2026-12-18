@@ -29,15 +29,6 @@ const httpLimiter = isRedisConfigured
 const port = process.env.PORT || 6000;
 const mongodbUrl = process.env.MONGODB_URL;
 
-const connectDb = async () => {
-  try {
-    await mongoose.connect(mongodbUrl);
-    console.log("db connected");
-  } catch (error) {
-    console.log("db error");
-  }
-};
-
 const app = express();
 app.use(helmet());
 app.use(
@@ -208,6 +199,15 @@ io.on("connection", (socket) => {
         socketId: socket.id,
         isOnline: true,
       });
+
+      // A disconnect may happen while the identity write is in flight.
+      // Clear only this socket's session so a newer connection is not affected.
+      if (!socket.connected) {
+        await User.findOneAndUpdate(
+          { _id: socket.userId, socketId: socket.id },
+          { $set: { socketId: null, isOnline: false } },
+        );
+      }
     } catch (error) {
       console.error("identity error:", error);
     }
@@ -219,6 +219,10 @@ io.on("connection", (socket) => {
       typeof longitude !== "number" ||
       !Number.isFinite(latitude) ||
       !Number.isFinite(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180 ||
       !canEmit(socket, "update-location", 3000)
     ) {
       return;
@@ -267,17 +271,22 @@ io.on("connection", (socket) => {
     async ({ bookingId, latitude, longitude } = {}) => {
       if (
         typeof bookingId !== "string" ||
+        !mongoose.Types.ObjectId.isValid(bookingId) ||
         typeof latitude !== "number" ||
         typeof longitude !== "number" ||
         !Number.isFinite(latitude) ||
         !Number.isFinite(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180 ||
         !canEmit(socket, "driver-location-update", 2000)
       ) {
         return;
       }
 
       let roleInRide = socket.rideRoles.get(bookingId);
-      if (!roleInRide && mongoose.Types.ObjectId.isValid(bookingId)) {
+      if (!roleInRide) {
         try {
           const booking = await Booking.findById(bookingId)
             .select("driver")
@@ -304,6 +313,7 @@ io.on("connection", (socket) => {
     if (
       !data?.bookingId ||
       typeof data.bookingId !== "string" ||
+      !mongoose.Types.ObjectId.isValid(data.bookingId) ||
       !socket.rooms.has(`ride-${data.bookingId}`) ||
       !canEmit(socket, "chat-message", 400)
     ) {
@@ -320,17 +330,33 @@ io.on("connection", (socket) => {
   socket.on("disconnect", async () => {
     if (!socket.userId) return;
     try {
-      await User.findByIdAndUpdate(socket.userId, {
-        socketId: null,
-        isOnline: false,
-      });
+      // Do not let an older tab/device disconnect mark a newer socket offline.
+      await User.findOneAndUpdate(
+        { _id: socket.userId, socketId: socket.id },
+        { $set: { socketId: null, isOnline: false } },
+      );
     } catch (error) {
       console.error("disconnect error:", error);
     }
   });
 });
 
-server.listen(port, () => {
-  connectDb();
-  console.log(`server is started ${port}`);
+// Do not accept traffic until MongoDB is ready. A failed connection exits so
+// the process manager can restart the service instead of serving a broken app.
+const startServer = async () => {
+  if (!mongodbUrl) {
+    throw new Error("MONGODB_URL is not configured");
+  }
+
+  await mongoose.connect(mongodbUrl);
+  console.log("db connected");
+
+  server.listen(port, () => {
+    console.log(`server is started ${port}`);
+  });
+};
+
+startServer().catch((error) => {
+  console.error("Socket server startup failed:", error);
+  process.exit(1);
 });
